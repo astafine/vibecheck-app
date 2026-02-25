@@ -5,45 +5,130 @@ import android.view.accessibility.AccessibilityEvent
 import android.util.Log
 import android.view.accessibility.AccessibilityNodeInfo // 2. Needed for 'source'
 
+
 class MyAccessibilityService : AccessibilityService() {
+    private val seenMessages = mutableSetOf<String>()
+    private var currentTypingBuffer = ""
+
+    // ADD THESE TWO LINES HERE:
+    private var lastResponseText = ""
+    private var lastResponseTime: Long = 0
+
+
 
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
-        // 1. Get the "God View" of the entire screen
-        val rootNode = rootInActiveWindow
+        // 1. Get the name of the app the child is currently looking at
+        val currentApp = event.packageName?.toString() ?: ""
 
-        if (rootNode != null) {
-            // 2. Scrape everything currently visible
-            scrapeAllText(rootNode)
+        // 2. Define which apps are worth scraping (Messenger, Chrome, WhatsApp, etc.)
+        // We EXCLUDE the launcher (com.google.android.apps.nexuslauncher) here
+        val appsToWatch = listOf(
+            "com.openai.chatgpt", // Add this!
+            "com.facebook.orca",         // Messenger
+            "com.whatsapp",              // WhatsApp
+            "com.android.chrome",        // Chrome
+            "com.instagram.android",     // Instagram
+            "com.google.android.apps.messaging" // SMS/Messages
+        )
 
-            // 3. Clean up to prevent the app from lagging
-            rootNode.recycle()
-        } else {
-            // If you see this in Logcat, toggle the service OFF/ON in settings
-            Log.w("VibeCheck", "Root node is null - cannot see screen content")
+        // 3. Only run the "God View" scraper if the user is in a target app
+        if (appsToWatch.contains(currentApp)) {
+            val rootNode = rootInActiveWindow
+
+            if (rootNode != null) {
+                scrapeAllText(rootNode)
+                rootNode.recycle()
+            } else {
+                Log.w("VibeCheck", "Root node is null in $currentApp")
+            }
         }
+        // If the app is NOT in our list (like the Home Screen), we do nothing.
     }
 
-    // This function "walks" the entire screen tree
     private fun scrapeAllText(node: AccessibilityNodeInfo) {
-        // 1. Check if THIS specific element has text
-        val text = node.text?.toString()
-        val className = node.className?.toString() ?: "UnknownClass"
-        val idName = node.viewIdResourceName ?: "No ID"
-        if (!text.isNullOrEmpty()) {
-            Log.d("VibeCheck", "Class: $className | ID: $idName | Text: $text")
-            // Your existing logic for typing vs viewing
-            val className = node.className?.toString() ?: ""
+        val text = node.text?.toString() ?: ""
+        val className = node.className?.toString() ?: ""
+
+        if (text.isNotEmpty()) {
+            if (pkgName.contains("chatgpt")) {
+                // 1. Identify YOUR Prompt (The search/request)
+                if (className.contains("EditText")) {
+                    // If it's a new prompt we haven't logged yet
+                    if (text != currentTypingBuffer && text != "Type a message") {
+                        currentTypingBuffer = text
+                        // We don't log "PROMPT" here yet because you're still typing.
+                        // We will log it once it disappears from the EditText (Sent).
+                    }
+                    return
+                }
+
+                // 2. Identify AI Output (The result)
+                // If text is NOT what we just typed and NOT the placeholder
+                if (text != "Type a message" && text != currentTypingBuffer) {
+
+                    // Stability check: Wait for the streaming to stop
+                    if (text == lastResponseText) {
+                        val currentTime = System.currentTimeMillis()
+                        if (currentTime - lastResponseTime > 1500) { // 1.5s stability
+                            if (!seenMessages.contains(text)) {
+
+                                // Check if the "Prompt" was recently saved but not logged
+                                if (currentTypingBuffer.isNotEmpty()) {
+                                    Log.d("VibeCheck", "--- CHATGPT SESSION START ---")
+                                    Log.d("VibeCheck", "USER PROMPT: $currentTypingBuffer")
+                                    currentTypingBuffer = "" // Clear it so we don't log it again
+                                }
+
+                                Log.d("VibeCheck", "CHATGPT AI RESPONSE: $text")
+                                Log.d("VibeCheck", "--- SESSION END ---")
+
+                                seenMessages.add(text)
+                            }
+                        }
+                    } else {
+                        // Update trackers while it's still streaming
+                        lastResponseText = text
+                        lastResponseTime = System.currentTimeMillis()
+                    }
+                    return
+                }
+            }
+
+            // 1. If it's the EditText, just update our buffer (Don't log yet!)
             if (className.contains("EditText")) {
-                Log.d("VibeCheck", "CHILD IS TYPING: $text")
+                currentTypingBuffer = text
+                return // Stop here
+            }
+
+            // 2. TRIGGER: Only log the buffer when we see "Sent" or "Delivered"
+            if (text.equals("Sent", ignoreCase = true) || text.equals("Delivered", ignoreCase = true)) {
+                if (currentTypingBuffer.isNotEmpty() && currentTypingBuffer != "Type a message…") {
+                    Log.d("VibeCheck", "FINAL MESSAGE SENT: $currentTypingBuffer")
+
+                    // Clear the buffer so we don't log the same message twice
+                    currentTypingBuffer = ""
+                }
+                return
+            }
+
+            // 3. (Optional) Still log incoming messages from the other person
+            // We know it's incoming if it's NOT in our buffer and NOT a system word
+            val noise = listOf("Type a message…", "Sent", "Delivered", "9:10 PM")
+            if (!noise.contains(text) && text != currentTypingBuffer) {
+                // Use your seenMessages logic here to prevent repeats of incoming chats
+                if (!seenMessages.contains(text)) {
+                    Log.d("VibeCheck", "RECEIVED: $text")
+                    seenMessages.add(text)
+                }
             }
         }
 
-        // 2. Now check all of this element's "children" (recursion)
+        // Recursion for children
         for (i in 0 until node.childCount) {
             val child = node.getChild(i)
-            if (child != null) {
-                scrapeAllText(child)
-                child.recycle()
+            child?.let {
+                scrapeAllText(it)
+                it.recycle()
             }
         }
     }
