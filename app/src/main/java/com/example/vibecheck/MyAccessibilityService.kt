@@ -5,6 +5,12 @@ import android.view.accessibility.AccessibilityEvent
 import android.util.Log
 import android.view.accessibility.AccessibilityNodeInfo // 2. Needed for 'source'
 
+import okhttp3.*
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.IOException
+
+private val client = OkHttpClient()
 
 class MyAccessibilityService : AccessibilityService() {
     private val seenMessages = mutableSetOf<String>()
@@ -14,86 +20,108 @@ class MyAccessibilityService : AccessibilityService() {
     private var lastResponseText = ""
     private var lastResponseTime: Long = 0
 
+    private fun sendToServer(app: String, type: String, content: String) {
+        val url = "http://10.0.2.2:8000/log" // 10.0.2.2 is 'localhost' for emulators
 
+        val json = """
+        {
+            "app": "$app",
+            "type": "$type",
+            "content": "${content.replace("\"", "\\\"")}",
+            "timestamp": "${System.currentTimeMillis()}"
+        }
+    """.trimIndent()
 
+        val body = json.toRequestBody("application/json; charset=utf-8".toMediaType())
+        val request = Request.Builder().url(url).post(body).build()
+
+        client.newCall(request).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                // Log.e("VibeCheck", "Server Error: ${e.message}")
+            }
+            override fun onResponse(call: Call, response: Response) {
+                response.close()
+            }
+        })
+    }
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
-        // 1. Get the name of the app the child is currently looking at
         val currentApp = event.packageName?.toString() ?: ""
 
-        // 2. Define which apps are worth scraping (Messenger, Chrome, WhatsApp, etc.)
-        // We EXCLUDE the launcher (com.google.android.apps.nexuslauncher) here
         val appsToWatch = listOf(
-            "com.openai.chatgpt", // Add this!
-            "com.facebook.orca",         // Messenger
-            "com.whatsapp",              // WhatsApp
-            "com.android.chrome",        // Chrome
-            "com.instagram.android",     // Instagram
-            "com.google.android.apps.messaging" // SMS/Messages
+            "com.openai.chatgpt",
+            "com.facebook.orca",
+            "com.whatsapp",
+            "com.android.chrome",
+            "com.instagram.android",
+            "com.google.android.apps.messaging"
         )
 
-        // 3. Only run the "God View" scraper if the user is in a target app
         if (appsToWatch.contains(currentApp)) {
-            val rootNode = rootInActiveWindow
+            // 1. RELAX THE FILTER: Remove 'isImportantEvent' for ChatGPT
+            // This ensures we catch the moment the AI finishes typing.
+            val rootNode = try {
+                rootInActiveWindow
+            } catch (e: Exception) {
+                null
+            }
 
             if (rootNode != null) {
                 scrapeAllText(rootNode)
                 rootNode.recycle()
-            } else {
-                Log.w("VibeCheck", "Root node is null in $currentApp")
             }
         }
-        // If the app is NOT in our list (like the Home Screen), we do nothing.
     }
 
     private fun scrapeAllText(node: AccessibilityNodeInfo) {
         val text = node.text?.toString() ?: ""
         val className = node.className?.toString() ?: ""
-
+        val pkgName = node.packageName?.toString() ?: ""
         if (text.isNotEmpty()) {
             if (pkgName.contains("chatgpt")) {
-                // 1. Identify YOUR Prompt (The search/request)
+
+                // 1. IS IT THE INPUT BOX? (Capture what you are typing)
                 if (className.contains("EditText")) {
-                    // If it's a new prompt we haven't logged yet
-                    if (text != currentTypingBuffer && text != "Type a message") {
+                    if (text != "Type a message") {
                         currentTypingBuffer = text
-                        // We don't log "PROMPT" here yet because you're still typing.
-                        // We will log it once it disappears from the EditText (Sent).
                     }
                     return
                 }
 
-                // 2. Identify AI Output (The result)
-                // If text is NOT what we just typed and NOT the placeholder
-                if (text != "Type a message" && text != currentTypingBuffer) {
+                // 2. IS IT YOUR SENT MESSAGE? (Check against buffer)
+                // If the text matches exactly what we just typed, it's a "SENT" message
+                if (currentTypingBuffer.isNotEmpty() && text.equals(currentTypingBuffer, ignoreCase = true)) {
+                    if (!seenMessages.contains("SENT_$text")) { // Unique key
+                        Log.d("VibeCheck", "SENT (USER): $text")
+                        sendToServer(pkgName, "SENT", text)
+                        seenMessages.add("SENT_$text")
+                    }
+                    return // EXIT early so it doesn't get logged as RECEIVED
+                }
 
-                    // Stability check: Wait for the streaming to stop
-                    if (text == lastResponseText) {
-                        val currentTime = System.currentTimeMillis()
-                        if (currentTime - lastResponseTime > 1500) { // 1.5s stability
-                            if (!seenMessages.contains(text)) {
+                // 3. IS IT AI OUTPUT? (Everything else)
+                val noise = listOf("Type a message", "ChatGPT", "2026", "PM", "AM", "•")
+                if (!noise.any { text.contains(it, ignoreCase = true) }) {
 
-                                // Check if the "Prompt" was recently saved but not logged
-                                if (currentTypingBuffer.isNotEmpty()) {
-                                    Log.d("VibeCheck", "--- CHATGPT SESSION START ---")
-                                    Log.d("VibeCheck", "USER PROMPT: $currentTypingBuffer")
-                                    currentTypingBuffer = "" // Clear it so we don't log it again
-                                }
-
-                                Log.d("VibeCheck", "CHATGPT AI RESPONSE: $text")
-                                Log.d("VibeCheck", "--- SESSION END ---")
-
-                                seenMessages.add(text)
-                            }
-                        }
-                    } else {
-                        // Update trackers while it's still streaming
+                    // Stability Logic for streaming text
+                    if (text != lastResponseText) {
                         lastResponseText = text
                         lastResponseTime = System.currentTimeMillis()
+                    } else {
+                        val silenceDuration = System.currentTimeMillis() - lastResponseTime
+
+                        // If stable for 2 seconds and NOT the same as our SENT buffer
+                        if (silenceDuration > 2000 && !text.equals(currentTypingBuffer, ignoreCase = true)) {
+                            if (!seenMessages.contains("RECEIVED_$text")) {
+                                Log.d("VibeCheck", "RECEIVED (AI FINAL): $text")
+                                sendToServer(pkgName, "RECEIVED", text)
+                                seenMessages.add("RECEIVED_$text")
+                                // Optional: clear buffer once answer is received
+                                // currentTypingBuffer = ""
+                            }
+                        }
                     }
-                    return
                 }
             }
-
             // 1. If it's the EditText, just update our buffer (Don't log yet!)
             if (className.contains("EditText")) {
                 currentTypingBuffer = text
@@ -104,6 +132,7 @@ class MyAccessibilityService : AccessibilityService() {
             if (text.equals("Sent", ignoreCase = true) || text.equals("Delivered", ignoreCase = true)) {
                 if (currentTypingBuffer.isNotEmpty() && currentTypingBuffer != "Type a message…") {
                     Log.d("VibeCheck", "FINAL MESSAGE SENT: $currentTypingBuffer")
+                    sendToServer(pkgName, "SENT", text)
 
                     // Clear the buffer so we don't log the same message twice
                     currentTypingBuffer = ""
@@ -118,6 +147,7 @@ class MyAccessibilityService : AccessibilityService() {
                 // Use your seenMessages logic here to prevent repeats of incoming chats
                 if (!seenMessages.contains(text)) {
                     Log.d("VibeCheck", "RECEIVED: $text")
+                    sendToServer(pkgName, "RECEIVED", text)
                     seenMessages.add(text)
                 }
             }
