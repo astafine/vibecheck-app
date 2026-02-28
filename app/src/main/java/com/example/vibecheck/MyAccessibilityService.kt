@@ -108,29 +108,37 @@ class MyAccessibilityService : AccessibilityService() {
                         lastSender = text
                     }
 
+                    // --- Inside your DFS Function ---
                     else -> {
                         val rect = android.graphics.Rect()
                         node.getBoundsInScreen(rect)
                         val screenWidth = resources.displayMetrics.widthPixels
 
+                        // GHOST DETECTION:
+                        // If the node is wider than 60% of the screen, it's a metadata/ghost node.
+                        val isWideNode = rect.width() > (screenWidth * 0.60)
+
                         if (text.isNotEmpty()) {
-                            // Clean the text first so deduplication works accurately
-                            val cleanText = text.replace("^[A-Z][a-z]+,\\s".toRegex(), "").trim()
+                            // Detect "Me" via position OR the "Name, " prefix
+                            val startsWithName = text.contains(Regex("^[A-Z][a-z]+,\\s"))
+                            val isRightSide = rect.left > (screenWidth * 0.45)
 
-                            // Threshold check
-                            val isRightSide = rect.left > (screenWidth * 0.4)
+                            val status = if (isWideNode) "GHOST" else "ACTUAL"
+                            val side = if (isRightSide || startsWithName) "RIGHT" else "LEFT"
 
-                            // Check if this is a "Spoken" node (often left is 0, but content includes "Jing, ")
-                            val isSpokenNode = text.startsWith("Jing, ") || text.startsWith("Me, ")
+                            // LOG EVERYTHING for debugging
+                            android.util.Log.d("VIBECHECK", "[$status] $side | L:${rect.left} W:${rect.width()} | Text: $text")
 
-                            val actualSender = when {
-                                isRightSide || isSpokenNode -> "Me"
-                                else -> if (lastSender == "Me" || lastSender == "Unknown") "Them" else lastSender
-                            }
+                            // ONLY add to database if it's NOT a ghost
+                            if (!isWideNode) {
+                                val cleanText = text.replace(Regex("^[A-Z][a-z]+,\\s"), "").trim()
+                                val actualSender = if (isRightSide || startsWithName) "Me" else {
+                                    if (lastSender == "Me" || lastSender == "Unknown") "Them" else lastSender
+                                }
 
-                            val noise = listOf("Active Now", "Delivered", "Sent", "Seen", "Type a message", "Message")
-                            if (!noise.contains(cleanText) && !timeRegex.matches(cleanText) && cleanText != lastSender) {
-                                if (cleanText.length > 0) {
+                                // Standard noise filter
+                                val noise = listOf("Active Now", "Delivered", "Sent", "Seen", "Type a message", "Message")
+                                if (!noise.contains(cleanText) && !timeRegex.matches(cleanText)) {
                                     messengerLogs.add(Triple(cleanText, actualSender, lastTime))
                                 }
                             }
@@ -181,9 +189,14 @@ class MyAccessibilityService : AccessibilityService() {
 
             // 2. High-Detail Messenger Logic
             if (currentApp.contains("orca")) {
-                messengerLogs.distinctBy { it.first }.forEach { (content, sender, time) ->
-                    sendToServer(currentApp, "CHAT", content, sender, time)
-                }
+                messengerLogs
+                    // Sort so "Me" comes before "Them" alphabetically (M before T)
+                    // or specifically handle the order
+                    .sortedBy { it.second } // "Me" < "Them"
+                    .distinctBy { it.first } // Now it keeps "Me" and drops "Them" for the same content
+                    .forEach { (content, sender, time) ->
+                        sendToServer(currentApp, "CHAT", content, sender, time)
+                    }
             }
             // 3. Generic Logic for other apps
             else {
