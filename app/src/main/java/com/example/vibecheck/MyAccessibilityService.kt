@@ -27,44 +27,48 @@ class MyAccessibilityService : AccessibilityService() {
     private val handler = Handler(Looper.getMainLooper())
     private var runnable: Runnable? = null
 
-    // A simple helper to generate a unique ID for a piece of text
-    private fun getSignature(app: String, content: String): Int {
-        return (app + content).hashCode()
+    private var lastSender = "Unknown"
+    private var lastTime = "Unknown"
+
+    private fun getSignature(app: String, type: String, content: String): Int {
+        return (app + type + content).hashCode()
     }
 
-    private fun sendToServer(app: String, type: String, content: String) {
-        val signature = getSignature(app, content)
+    private fun sendToServer(
+        app: String,
+        type: String,
+        content: String,
+        sender: String = "N/A",  // Default value if not provided
+        chatTime: String = "N/A" // Default value if not provided
+    ) {
+        // 1. Check for duplicates using the full context
+        val signature = (app + type + content + sender).hashCode()
         if (seenContentSignatures.contains(signature)) return
         seenContentSignatures.add(signature)
 
-        val url = "http://10.0.2.2:8000/log"
-
-        // 1. Build JSON safely using the proper object
+        // 2. Build the JSON Object
         val jsonObject = org.json.JSONObject().apply {
             put("app", app)
             put("type", type)
-            put("content", content) // JSONObject handles escaping \n and " automatically
+            put("sender", sender)
+            put("chat_time", chatTime)
+            put("content", content)
             put("timestamp", System.currentTimeMillis())
         }
 
-        // 2. Convert to string and send
         val jsonString = jsonObject.toString()
         val body = jsonString.toRequestBody("application/json; charset=utf-8".toMediaType())
 
         val request = Request.Builder()
-            .url(url)
+            .url("http://10.0.2.2:8000/log")
             .post(body)
             .build()
 
         client.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
-                android.util.Log.e("VibeCheck", "Network Error: ${e.message}")
+                android.util.Log.e("VIBE_DEBUG", "Network Error: ${e.message}")
             }
             override fun onResponse(call: Call, response: Response) {
-                // Always log the code if it's not 200 to see why backend is mad
-                if (!response.isSuccessful) {
-                    android.util.Log.e("VibeCheck", "Backend Error: ${response.code}")
-                }
                 response.close()
             }
         })
@@ -72,115 +76,111 @@ class MyAccessibilityService : AccessibilityService() {
     private fun dfs(
         node: AccessibilityNodeInfo?,
         pkgName: String,
-        searchTerms: MutableList<String>,
-        receivedMessages: MutableList<String>,
-        sentMessages: MutableList<String>
+        searched: MutableList<String>,
+        received: MutableList<String>,
+        sent: MutableList<String>,
+        messengerLogs: MutableList<Triple<String, String, String>>
     ) {
         if (node == null) return
 
-        val text = node.text?.toString()
+        val text = node.text?.toString()?.trim() ?: ""
         val resourceId = node.viewIdResourceName ?: ""
         val className = node.className?.toString() ?: ""
 
-        if (!text.isNullOrBlank()) {
-            // --- CHROME LOGIC ---
+        if (text.isNotEmpty()) {
             if (pkgName.contains("chrome")) {
                 if (resourceId.contains("url_bar") || resourceId.contains("search_box")) {
-                    searchTerms.add(text)
+                    searched.add(text)
                 } else {
-                    receivedMessages.add(text) // This fixes the "Missing Received" in Chrome
+                    received.add(text)
                 }
             }
-            // --- MESSENGER LOGIC (com.facebook.orca) ---
             else if (pkgName.contains("orca") || pkgName.contains("facebook")) {
-                val rect = android.graphics.Rect()
-                node.getBoundsInScreen(rect)
-                val screenWidth = resources.displayMetrics.widthPixels
+                val timeRegex = Regex(".*\\d{1,2}:\\d{2}\\s?(AM|PM).*|.*(MON|TUE|WED|THU|FRI|SAT|SUN).*")
+                when {
+                    timeRegex.matches(text) -> lastTime = text
+                    resourceId.contains("message_sender_name") -> {
+                        lastSender = text
+                    }
+                    resourceId.contains("message_text") || (className.contains("EditText") && text != "Message") -> {
+                        val rect = android.graphics.Rect()
+                        node.getBoundsInScreen(rect)
+                        val screenWidth = resources.displayMetrics.widthPixels
 
-                // Check if it's the Input Field
-                if (className.contains("EditText") || resourceId.contains("text_input")) {
-                    sentMessages.add(text)
-                }
-                // Check position: Right side = Sent, Left side = Received
-                else if (rect.left > screenWidth / 2) {
-                    sentMessages.add(text)
-                } else {
-                    receivedMessages.add(text)
+                        val type: String
+                        val actualSender: String
+
+                        if (rect.left > screenWidth / 2) {
+                            type = "SENT"
+                            actualSender = "Me" // Force sender to 'Me' if it's on the right
+                        } else {
+                            type = "RECEIVED"
+                            // If it's on the left but we haven't found a name yet,
+                            // use the last found name or 'Them'
+                            actualSender = if (lastSender == "Me" || lastSender == "Unknown") "Them" else lastSender
+                        }
+
+                        if (text != "Sent" && text != "Delivered") {
+                            messengerLogs.add(Triple(text, lastSender, lastTime))
+                        }
+                    }
                 }
             }
-            // --- CATCH-ALL (WhatsApp, ChatGPT, etc.) ---
             else {
-                receivedMessages.add(text)
+                received.add(text)
             }
         }
 
         for (i in 0 until node.childCount) {
-            val child = node.getChild(i)
-            dfs(child, pkgName, searchTerms, receivedMessages, sentMessages)
+            dfs(node.getChild(i), pkgName, searched, received, sent, messengerLogs)
         }
     }
-    override fun onAccessibilityEvent(event: AccessibilityEvent) {
-        android.util.Log.d("VIBE_DEBUG", "EVENT DETECTED: ${event.packageName}")
-        val currentApp = event.packageName?.toString() ?: ""
-        val appsToWatch = listOf(
-            "com.openai.chatgpt",
-            "com.facebook.orca",
-            "com.whatsapp",
-            "com.android.chrome",
-            "com.instagram.android",
-            "com.google.android.apps.messaging"
-        )
 
-        // Only proceed if it's an app we care about
+    override fun onAccessibilityEvent(event: AccessibilityEvent) {
+        val currentApp = event.packageName?.toString() ?: ""
+        val appsToWatch = listOf("com.openai.chatgpt", "com.facebook.orca", "com.whatsapp", "com.android.chrome")
+
         if (!appsToWatch.any { currentApp.contains(it) }) return
 
-        // DEBOUNCE: Cancel the previous capture if a new event happens quickly
         runnable?.let { handler.removeCallbacks(it) }
 
         runnable = Runnable {
-
             val rootNode = try { rootInActiveWindow } catch (e: Exception) { null } ?: return@Runnable
-            if (rootNode == null) {
-                Log.d("VIBE_DEBUG", "CANCELLING: rootInActiveWindow is null")
-                return@Runnable
-            }
 
-            Log.d("VIBE_DEBUG", "SUCCESS: Found root node for $currentApp. Starting DFS...")
+            // RESET THESE EVERY TIME
+            lastSender = "Unknown"
+            lastTime = "Unknown"
+
             val searched = mutableListOf<String>()
             val received = mutableListOf<String>()
             val sent = mutableListOf<String>()
+            val messengerLogs = mutableListOf<Triple<String, String, String>>()
 
-            // 1. Run the unified DFS (Pass the currentApp so it knows which logic to use)
-            dfs(rootNode, currentApp, searched, received, sent)
-            Log.d("VIBE_DEBUG", "DFS Result: Searched(${searched.size}) Sent(${sent.size}) Recv(${received.size})")
-            // 2. Handle SEARCHED (Mainly for Chrome)
+            lastSender = "Unknown"
+            lastTime = "Unknown"
+
+            dfs(rootNode, currentApp, searched, received, sent, messengerLogs)
+
+            // 1. Chrome Searches
             if (searched.isNotEmpty()) {
-                val fullSearch = searched.distinct().joinToString(" ")
-                sendToServer(currentApp, "SEARCHED", fullSearch)
+                sendToServer(currentApp, "SEARCHED", searched.distinct().joinToString(" "))
             }
 
-            // 3. Handle SENT (For Messenger/WhatsApp/ChatGPT)
-            if (sent.isNotEmpty()) {
-                val fullSent = sent.distinct().joinToString("\n").trim()
-                if (fullSent.isNotEmpty()) {
-                    sendToServer(currentApp, "SENT", fullSent)
+            // 2. High-Detail Messenger Logic
+            if (currentApp.contains("orca")) {
+                messengerLogs.distinctBy { it.first }.forEach { (content, sender, time) ->
+                    sendToServer(currentApp, "CHAT", content, sender, time)
                 }
             }
-
-            // 4. Handle RECEIVED (For everything else)
-            if (received.isNotEmpty()) {
-                val fullReceived = received.distinct().joinToString("\n").trim()
-                // Filter out tiny fragments or system noise
-                if (fullReceived.length > 5) {
-                    sendToServer(currentApp, "RECEIVED", fullReceived)
+            // 3. Generic Logic for other apps
+            else {
+                sent.distinct().forEach { msg -> sendToServer(currentApp, "SENT", msg) }
+                received.distinct().forEach { msg ->
+                    if (msg.length > 3) sendToServer(currentApp, "RECEIVED", msg)
                 }
             }
-
             rootNode.recycle()
         }
-
-        // Wait 1 second of "silence" before triggering the scrape
-        // This allows the UI to settle (e.g., after scrolling or typing)
         handler.postDelayed(runnable!!, 1000)
     }
 
