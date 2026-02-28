@@ -30,6 +30,9 @@ class MyAccessibilityService : AccessibilityService() {
     private var lastSender = "Unknown"
     private var lastTime = "Unknown"
 
+    private var isFirstScanForChat = true
+    private var lastChatId = "" // To detect when you switch from one friend to another
+
     private fun getSignature(app: String, type: String, content: String): Int {
         return (app + type + content).hashCode()
     }
@@ -114,33 +117,32 @@ class MyAccessibilityService : AccessibilityService() {
                         node.getBoundsInScreen(rect)
                         val screenWidth = resources.displayMetrics.widthPixels
 
-                        // GHOST DETECTION:
-                        // If the node is wider than 60% of the screen, it's a metadata/ghost node.
-                        val isWideNode = rect.width() > (screenWidth * 0.60)
+                        // 1. Ghost Filter (Wide nodes are system noise)
+                        val isWideNode = rect.width() > (screenWidth * 0.70)
 
-                        if (text.isNotEmpty()) {
-                            // Detect "Me" via position OR the "Name, " prefix
-                            val startsWithName = text.contains(Regex("^[A-Z][a-z]+,\\s"))
+                        if (text.isNotEmpty() && !isWideNode) {
+                            // 2. STICK TO PURE MATH
+                            // Anything starting in the left 45% of the screen is THE PERSON WE ARE TALKING TO.
                             val isRightSide = rect.left > (screenWidth * 0.45)
 
-                            val status = if (isWideNode) "GHOST" else "ACTUAL"
-                            val side = if (isRightSide || startsWithName) "RIGHT" else "LEFT"
+                            // 3. LOG FOR TRUTH
+                            val sideLabel = if (isRightSide) "RIGHT" else "LEFT"
+                            android.util.Log.d("VIBECHECK", "[ACTUAL] $sideLabel | L:${rect.left} W:${rect.width()} | Text: $text")
 
-                            // LOG EVERYTHING for debugging
-                            android.util.Log.d("VIBECHECK", "[$status] $side | L:${rect.left} W:${rect.width()} | Text: $text")
+                            // 4. Assign Sender
+                            val actualSender = if (isRightSide) {
+                                "Me"
+                            } else {
+                                // Use the last detected sender name for the left side
+                                if (lastSender == "Me" || lastSender == "Unknown") "Them" else lastSender
+                            }
 
-                            // ONLY add to database if it's NOT a ghost
-                            if (!isWideNode) {
-                                val cleanText = text.replace(Regex("^[A-Z][a-z]+,\\s"), "").trim()
-                                val actualSender = if (isRightSide || startsWithName) "Me" else {
-                                    if (lastSender == "Me" || lastSender == "Unknown") "Them" else lastSender
-                                }
+                            // 5. Clean text for the database
+                            val cleanText = text.replace(Regex("^[A-Z][a-z]+,\\s"), "").trim()
 
-                                // Standard noise filter
-                                val noise = listOf("Active Now", "Delivered", "Sent", "Seen", "Type a message", "Message")
-                                if (!noise.contains(cleanText) && !timeRegex.matches(cleanText)) {
-                                    messengerLogs.add(Triple(cleanText, actualSender, lastTime))
-                                }
+                            val noise = listOf("Active Now", "Delivered", "Sent", "Seen", "Type a message", "Message")
+                            if (!noise.contains(cleanText) && !timeRegex.matches(cleanText) && cleanText != lastSender) {
+                                messengerLogs.add(Triple(cleanText, actualSender, lastTime))
                             }
                         }
                     }
