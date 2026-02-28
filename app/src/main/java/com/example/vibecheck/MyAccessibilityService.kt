@@ -30,9 +30,6 @@ class MyAccessibilityService : AccessibilityService() {
     private var lastSender = "Unknown"
     private var lastTime = "Unknown"
 
-    private var isFirstScanForChat = true
-    private var lastChatId = "" // To detect when you switch from one friend to another
-
     private fun getSignature(app: String, type: String, content: String): Int {
         return (app + type + content).hashCode()
     }
@@ -159,6 +156,10 @@ class MyAccessibilityService : AccessibilityService() {
         }
     }
 
+    // Add these as class-level variables
+    private var lastChatId = ""
+    private var isFirstScanForChat = true
+
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
         val currentApp = event.packageName?.toString() ?: ""
         val appsToWatch = listOf("com.openai.chatgpt", "com.facebook.orca", "com.whatsapp", "com.android.chrome")
@@ -170,7 +171,21 @@ class MyAccessibilityService : AccessibilityService() {
         runnable = Runnable {
             val rootNode = try { rootInActiveWindow } catch (e: Exception) { null } ?: return@Runnable
 
-            // RESET THESE EVERY TIME
+            // 1. IMPROVED CHAT DETECTION (Messenger specific)
+            if (currentApp.contains("orca")) {
+                val currentChatTitle = findChatTitle(rootNode)
+
+                // If the chat title changed OR we just opened the app
+                if (currentChatTitle != lastChatId && currentChatTitle != "HeaderNotFound") {
+                    android.util.Log.d("VIBECHECK", "Chat switched to: $currentChatTitle. Muting backlog...")
+                    lastChatId = currentChatTitle
+                    isFirstScanForChat = true
+                }
+            } else {
+                lastChatId = ""
+                isFirstScanForChat = false
+            }
+
             lastSender = "Unknown"
             lastTime = "Unknown"
 
@@ -179,37 +194,81 @@ class MyAccessibilityService : AccessibilityService() {
             val sent = mutableListOf<String>()
             val messengerLogs = mutableListOf<Triple<String, String, String>>()
 
-            lastSender = "Unknown"
-            lastTime = "Unknown"
-
             dfs(rootNode, currentApp, searched, received, sent, messengerLogs)
 
-            // 1. Chrome Searches
+            // 2. CHROME LOGIC
             if (searched.isNotEmpty()) {
                 sendToServer(currentApp, "SEARCHED", searched.distinct().joinToString(" "))
             }
 
-            // 2. High-Detail Messenger Logic
+            // 3. MESSENGER LOGIC (The Fix)
             if (currentApp.contains("orca")) {
+                // Step A: Collect all signatures from this screen
                 messengerLogs
-                    // Sort so "Me" comes before "Them" alphabetically (M before T)
-                    // or specifically handle the order
-                    .sortedBy { it.second } // "Me" < "Them"
-                    .distinctBy { it.first } // Now it keeps "Me" and drops "Them" for the same content
+                    .sortedBy { if (it.second == "Me") 0 else 1 }
+                    .distinctBy { it.first }
                     .forEach { (content, sender, time) ->
-                        sendToServer(currentApp, "CHAT", content, sender, time)
+                        val signature = (currentApp + content).hashCode()
+
+                        if (isFirstScanForChat) {
+                            // Mark as "already seen" so we don't log them as new later
+                            seenContentSignatures.add(signature)
+                        } else {
+                            // Only send if it's NOT the first scan
+                            sendToServer(currentApp, "CHAT", content, sender, time)
+                        }
                     }
+
+                // Step B: Once we've seen the screen once, allow future messages to be logged
+                if (messengerLogs.isNotEmpty()) {
+                    isFirstScanForChat = false
+                }
             }
-            // 3. Generic Logic for other apps
+
+            // 4. GENERIC LOGIC
             else {
                 sent.distinct().forEach { msg -> sendToServer(currentApp, "SENT", msg) }
                 received.distinct().forEach { msg ->
                     if (msg.length > 3) sendToServer(currentApp, "RECEIVED", msg)
                 }
             }
-            rootNode.recycle()
+
+            try { rootNode.recycle() } catch (e: Exception) {}
         }
+
         handler.postDelayed(runnable!!, 1000)
+    }
+
+    // FIX: Find chat title by looking for the top-most text (the header)
+    private fun findChatTitle(rootNode: AccessibilityNodeInfo): String {
+        val rect = android.graphics.Rect()
+
+        // We look for a node that is:
+        // 1. Near the top of the screen (rect.top < 200)
+        // 2. Centered or Left-aligned (the name)
+        // 3. Has text
+
+        fun findTitleRecursive(node: AccessibilityNodeInfo?): String? {
+            if (node == null) return null
+            node.getBoundsInScreen(rect)
+
+            // Standard Android Status Bar is roughly 100px. Header is usually between 100-300.
+            if (rect.top in 50..250 && !node.text.isNullOrBlank()) {
+                val txt = node.text.toString()
+                // Ignore common noise
+                if (txt != "Active Now" && txt != "Messenger" && txt.length > 1) {
+                    return txt
+                }
+            }
+
+            for (i in 0 until node.childCount) {
+                val result = findTitleRecursive(node.getChild(i))
+                if (result != null) return result
+            }
+            return null
+        }
+
+        return findTitleRecursive(rootNode) ?: "HeaderNotFound"
     }
 
     private fun scrapeAllText(node: AccessibilityNodeInfo) {
