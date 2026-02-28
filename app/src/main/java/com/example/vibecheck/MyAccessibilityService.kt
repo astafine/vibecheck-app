@@ -98,32 +98,45 @@ class MyAccessibilityService : AccessibilityService() {
             else if (pkgName.contains("orca") || pkgName.contains("facebook")) {
                 val timeRegex = Regex(".*\\d{1,2}:\\d{2}\\s?(AM|PM).*|.*(MON|TUE|WED|THU|FRI|SAT|SUN).*")
                 when {
-                    timeRegex.matches(text) -> lastTime = text
+                    // 1. Capture Time
+                    timeRegex.matches(text) -> {
+                        lastTime = text
+                    }
+
+                    // 2. Capture Name (Header)
                     resourceId.contains("message_sender_name") -> {
                         lastSender = text
                     }
-                    resourceId.contains("message_text") || (className.contains("EditText") && text != "Message") -> {
+
+                    else -> {
                         val rect = android.graphics.Rect()
                         node.getBoundsInScreen(rect)
                         val screenWidth = resources.displayMetrics.widthPixels
 
-                        val type: String
-                        val actualSender: String
+                        if (text.isNotEmpty()) {
+                            // Clean the text first so deduplication works accurately
+                            val cleanText = text.replace("^[A-Z][a-z]+,\\s".toRegex(), "").trim()
 
-                        if (rect.left > screenWidth / 2) {
-                            type = "SENT"
-                            actualSender = "Me" // Force sender to 'Me' if it's on the right
-                        } else {
-                            type = "RECEIVED"
-                            // If it's on the left but we haven't found a name yet,
-                            // use the last found name or 'Them'
-                            actualSender = if (lastSender == "Me" || lastSender == "Unknown") "Them" else lastSender
-                        }
+                            // Threshold check
+                            val isRightSide = rect.left > (screenWidth * 0.4)
 
-                        if (text != "Sent" && text != "Delivered") {
-                            messengerLogs.add(Triple(text, lastSender, lastTime))
+                            // Check if this is a "Spoken" node (often left is 0, but content includes "Jing, ")
+                            val isSpokenNode = text.startsWith("Jing, ") || text.startsWith("Me, ")
+
+                            val actualSender = when {
+                                isRightSide || isSpokenNode -> "Me"
+                                else -> if (lastSender == "Me" || lastSender == "Unknown") "Them" else lastSender
+                            }
+
+                            val noise = listOf("Active Now", "Delivered", "Sent", "Seen", "Type a message", "Message")
+                            if (!noise.contains(cleanText) && !timeRegex.matches(cleanText) && cleanText != lastSender) {
+                                if (cleanText.length > 0) {
+                                    messengerLogs.add(Triple(cleanText, actualSender, lastTime))
+                                }
+                            }
                         }
                     }
+
                 }
             }
             else {
