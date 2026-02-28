@@ -34,30 +34,37 @@ class MyAccessibilityService : AccessibilityService() {
 
     private fun sendToServer(app: String, type: String, content: String) {
         val signature = getSignature(app, content)
-        // If we've seen this exact text in this exact app before, skip it
         if (seenContentSignatures.contains(signature)) return
-        // Otherwise, save it and send it
         seenContentSignatures.add(signature)
 
-        val url = "http://10.0.2.2:8000/log" // 10.0.2.2 is 'localhost' for emulators
+        val url = "http://10.0.2.2:8000/log"
 
-        val json = """
-        {
-            "app": "$app",
-            "type": "$type",
-            "content": "${content.replace("\"", "\\\"")}",
-            "timestamp": "${System.currentTimeMillis()}"
+        // 1. Build JSON safely using the proper object
+        val jsonObject = org.json.JSONObject().apply {
+            put("app", app)
+            put("type", type)
+            put("content", content) // JSONObject handles escaping \n and " automatically
+            put("timestamp", System.currentTimeMillis())
         }
-        """.trimIndent()
 
-        val body = json.toRequestBody("application/json; charset=utf-8".toMediaType())
-        val request = Request.Builder().url(url).post(body).build()
+        // 2. Convert to string and send
+        val jsonString = jsonObject.toString()
+        val body = jsonString.toRequestBody("application/json; charset=utf-8".toMediaType())
+
+        val request = Request.Builder()
+            .url(url)
+            .post(body)
+            .build()
 
         client.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
-                // Log.e("VibeCheck", "Server Error: ${e.message}")
+                android.util.Log.e("VibeCheck", "Network Error: ${e.message}")
             }
             override fun onResponse(call: Call, response: Response) {
+                // Always log the code if it's not 200 to see why backend is mad
+                if (!response.isSuccessful) {
+                    android.util.Log.e("VibeCheck", "Backend Error: ${response.code}")
+                }
                 response.close()
             }
         })
@@ -76,43 +83,44 @@ class MyAccessibilityService : AccessibilityService() {
         val className = node.className?.toString() ?: ""
 
         if (!text.isNullOrBlank()) {
-            // --- LOGIC FOR CHROME ---
-            if (pkgName.contains("com.android.chrome")) {
+            // --- CHROME LOGIC ---
+            if (pkgName.contains("chrome")) {
                 if (resourceId.contains("url_bar") || resourceId.contains("search_box")) {
                     searchTerms.add(text)
                 } else {
-                    receivedMessages.add(text)
+                    receivedMessages.add(text) // This fixes the "Missing Received" in Chrome
                 }
             }
-            // --- LOGIC FOR MESSENGER (com.facebook.orca) ---
-            else if (pkgName.contains("com.facebook.orca")) {
+            // --- MESSENGER LOGIC (com.facebook.orca) ---
+            else if (pkgName.contains("orca") || pkgName.contains("facebook")) {
                 val rect = android.graphics.Rect()
                 node.getBoundsInScreen(rect)
                 val screenWidth = resources.displayMetrics.widthPixels
 
-                // 1. Is it the typing area? (Usually SENT)
-                if (className.contains("EditText")) {
+                // Check if it's the Input Field
+                if (className.contains("EditText") || resourceId.contains("text_input")) {
                     sentMessages.add(text)
                 }
-                // 2. Is it a message bubble? Check horizontal position
+                // Check position: Right side = Sent, Left side = Received
                 else if (rect.left > screenWidth / 2) {
-                    sentMessages.add(text) // Right side = Me
+                    sentMessages.add(text)
                 } else {
-                    receivedMessages.add(text) // Left side = Them
+                    receivedMessages.add(text)
                 }
             }
-            // --- DEFAULT LOGIC FOR OTHER APPS ---
+            // --- CATCH-ALL (WhatsApp, ChatGPT, etc.) ---
             else {
                 receivedMessages.add(text)
             }
         }
 
         for (i in 0 until node.childCount) {
-            dfs(node.getChild(i), pkgName, searchTerms, receivedMessages, sentMessages)
+            val child = node.getChild(i)
+            dfs(child, pkgName, searchTerms, receivedMessages, sentMessages)
         }
     }
-
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
+        android.util.Log.d("VIBE_DEBUG", "EVENT DETECTED: ${event.packageName}")
         val currentApp = event.packageName?.toString() ?: ""
         val appsToWatch = listOf(
             "com.openai.chatgpt",
@@ -130,15 +138,21 @@ class MyAccessibilityService : AccessibilityService() {
         runnable?.let { handler.removeCallbacks(it) }
 
         runnable = Runnable {
-            val rootNode = try { rootInActiveWindow } catch (e: Exception) { null } ?: return@Runnable
 
+            val rootNode = try { rootInActiveWindow } catch (e: Exception) { null } ?: return@Runnable
+            if (rootNode == null) {
+                Log.d("VIBE_DEBUG", "CANCELLING: rootInActiveWindow is null")
+                return@Runnable
+            }
+
+            Log.d("VIBE_DEBUG", "SUCCESS: Found root node for $currentApp. Starting DFS...")
             val searched = mutableListOf<String>()
             val received = mutableListOf<String>()
             val sent = mutableListOf<String>()
 
             // 1. Run the unified DFS (Pass the currentApp so it knows which logic to use)
             dfs(rootNode, currentApp, searched, received, sent)
-
+            Log.d("VIBE_DEBUG", "DFS Result: Searched(${searched.size}) Sent(${sent.size}) Recv(${received.size})")
             // 2. Handle SEARCHED (Mainly for Chrome)
             if (searched.isNotEmpty()) {
                 val fullSearch = searched.distinct().joinToString(" ")
