@@ -48,17 +48,40 @@ class MainActivity : AppCompatActivity() {
         prefs.edit().putString("USER_MODE", role).apply()
         proceedToNextScreen(role)
     }
+    override fun onResume() {
+        super.onResume()
+
+        // Check if the service is actually running
+        if (isAccessibilityServiceEnabled()) {
+            // Save the state so we don't ask again!
+            prefs.edit().putBoolean("HAS_ACCESSIBILITY_PERMISSION", true).apply()
+        }
+    }
+
+    private fun isAccessibilityServiceEnabled(): Boolean {
+        val am = getSystemService(android.content.Context.ACCESSIBILITY_SERVICE) as android.view.accessibility.AccessibilityManager
+
+        // Use FEEDBACK_ALL_MASK to get all services, or iterate through the list
+        val enabledServices = am.getEnabledAccessibilityServiceList(android.accessibilityservice.AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
+
+        for (service in enabledServices) {
+            // This checks if your app's package name is in the list of enabled services
+            if (service.resolveInfo.serviceInfo.packageName == packageName) {
+                return true
+            }
+        }
+        return false
+    }
 
     private fun proceedToNextScreen(role: String?) {
         when (role) {
             "CHILD" -> {
-                val hasPermission = prefs.getBoolean("HAS_ACCESSIBILITY_PERMISSION", false)
-                if (!hasPermission) {
-                    // Open settings for the first time
-                    startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                } else {
-                    // Go to the QR Generation screen
+                // ALWAYS check the real system status, not just your saved file
+                if (isAccessibilityServiceEnabled()) {
                     startActivity(Intent(this, ChildMenuActivity::class.java))
+                } else {
+                    // If it's not actually running, go to settings
+                    startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                 }
             }
             "PARENT" -> {
