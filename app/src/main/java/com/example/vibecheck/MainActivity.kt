@@ -12,9 +12,11 @@ import android.content.Intent
 import android.provider.Settings
 
 class MainActivity : AppCompatActivity() {
+    private lateinit var prefs: SharedPreferences
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val prefs = getSharedPreferences("VibeCheckPrefs", MODE_PRIVATE)
+        prefs = getSharedPreferences("VibeCheckPrefs", MODE_PRIVATE)
         // 1. Check if user already picked a role to skip the screen next time
         /*
         if (prefs.contains("USER_MODE")) {
@@ -50,7 +52,14 @@ class MainActivity : AppCompatActivity() {
     private fun proceedToNextScreen(role: String?) {
         when (role) {
             "CHILD" -> {
-                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                val hasPermission = prefs.getBoolean("HAS_ACCESSIBILITY_PERMISSION", false)
+                if (!hasPermission) {
+                    // Open settings for the first time
+                    startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                } else {
+                    // Go to the QR Generation screen
+                    startActivity(Intent(this, ChildMenuActivity::class.java))
+                }
             }
             "PARENT" -> {
                 // For testing, just show a Log or a Toast instead of an empty block
