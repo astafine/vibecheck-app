@@ -17,6 +17,10 @@ import com.google.zxing.MultiFormatReader
 import com.google.zxing.RGBLuminanceSource
 import com.google.zxing.common.HybridBinarizer
 
+import android.content.Intent
+import androidx.appcompat.app.AlertDialog
+import com.example.vibecheck.ChildData // Import your data model
+
 private val IS_TESTING_MODE = true
 
 class DashboardActivity : AppCompatActivity() {
@@ -69,7 +73,29 @@ class DashboardActivity : AppCompatActivity() {
 
         // Once the data returns, navigate to a new screen to display it
     }
+    private fun showChildSelectionMenu(childrenList: List<ChildData>) {
+        val names = childrenList.map { it.name }.toTypedArray()
 
+        AlertDialog.Builder(this)
+            .setTitle("Select a Child")
+            .setItems(names) { _, which ->
+                val selectedChild = childrenList[which]
+                // 3. Launch the Dashboard passing the specific ID
+                val intent = Intent(this, ChildProfileActivity::class.java)
+                intent.putExtra("CHILD_UUID", selectedChild.id)
+                startActivity(intent)
+            }
+            .show()
+    }
+    private fun getLinkedChildrenFromPrefs(): List<ChildData> {
+        val prefs = getSharedPreferences("VibeCheckPrefs", MODE_PRIVATE)
+        val childId = prefs.getString("LINKED_CHILD_UUID", null) ?: return emptyList()
+
+        // We create a list containing the linked child
+        // In the future, you'll replace "My Child" with the real name fetched from your backend
+        return listOf(ChildData(childId, "My Child"))
+    }
+    
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -88,7 +114,6 @@ class DashboardActivity : AppCompatActivity() {
             insets
         }
 
-        
 
         findViewById<Button>(R.id.btnConnect).setOnClickListener {
             if (IS_TESTING_MODE) {
@@ -117,14 +142,13 @@ class DashboardActivity : AppCompatActivity() {
 
         findViewById<Button>(R.id.btnViewVibe).setOnClickListener {
             Toast.makeText(this, "Vibe clicked!", Toast.LENGTH_SHORT).show()
-            val prefs = getSharedPreferences("VibeCheckPrefs", MODE_PRIVATE)
-            val childId = prefs.getString("LINKED_CHILD_UUID", null)
 
-            if (childId != null) {
-                // Fetch logic goes here
-                fetchChildDataFromBackend(childId)
+            val linkedChildren = getLinkedChildrenFromPrefs()
+            if (linkedChildren.isNotEmpty()) {
+                // 2. Show the selection menu
+                showChildSelectionMenu(linkedChildren)
             } else {
-                Toast.makeText(this, "No child linked yet!", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "No children linked yet!", Toast.LENGTH_SHORT).show()
             }
         }
     }
