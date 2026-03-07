@@ -115,12 +115,16 @@ class MyAccessibilityService : AccessibilityService() {
 
                         // 1. Ghost Filter (Wide nodes are system noise)
                         val isWideNode = rect.width() > (screenWidth * 0.70)
+                        val width = rect.width()
+                        val left = rect.left
+                        val right = rect.right
+                        android.util.Log.d("VIBECHECK", "isWideNode:$width, $screenWidth, $text, left:$left, right:$right")
 
                         if (text.isNotEmpty() && !isWideNode) {
                             // 2. STICK TO PURE MATH
                             // Anything starting in the left 45% of the screen is THE PERSON WE ARE TALKING TO.
                             val isRightSide = rect.left > (screenWidth * 0.45)
-
+                            val isLeftSide = rect.left < (screenWidth * 0.25)
                             // 3. LOG FOR TRUTH
                             val sideLabel = if (isRightSide) "RIGHT" else "LEFT"
                             android.util.Log.d("VIBECHECK", "[ACTUAL] $sideLabel | L:${rect.left} W:${rect.width()} | Text: $text")
@@ -160,6 +164,18 @@ class MyAccessibilityService : AccessibilityService() {
     private var isFirstScanForChat = true
 
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
+        // 1. Always check the current mode first
+        val prefs = getSharedPreferences("VibeCheckPrefs", MODE_PRIVATE)
+        val mode = prefs.getString("USER_MODE", "NONE")
+
+        // 2. THE ULTIMATE BLOCKER:
+        // If it's NOT a child, stop immediately.
+        // This protects the parent even if they accidentally flip the toggle.
+        if (mode != "CHILD") {
+            return
+        }
+
+
         val currentApp = event.packageName?.toString() ?: ""
         val appsToWatch = listOf("com.openai.chatgpt", "com.facebook.orca", "com.whatsapp", "com.android.chrome")
 
